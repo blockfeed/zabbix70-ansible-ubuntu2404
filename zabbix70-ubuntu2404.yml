@@ -1,0 +1,191 @@
+---
+- name: Install and configure Zabbix 7.0 LTS (server+frontend+agent) on Ubuntu 24.04 (MySQL + Nginx)
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    # Zabbix repo package (per official download instructions)
+    zabbix_release_deb_url: "https://repo.zabbix.com/zabbix/7.0/ubuntu/pool/main/z/zabbix-release/zabbix-release_latest_7.0+ubuntu24.04_all.deb"
+    zabbix_release_deb_path: "/tmp/zabbix-release_latest_7.0+ubuntu24.04_all.deb"
+
+    # Zabbix DB settings (local MySQL)
+    zabbix_db_name: "zabbix"
+    zabbix_db_user: "zabbix"
+    # Set via --extra-vars or edit here. Recommended: pass with --extra-vars + use Ansible Vault in real life.
+    zabbix_db_password: "CHANGE_ME"
+
+    # Zabbix frontend (Nginx) settings
+    zabbix_frontend_listen_port: 8080
+    zabbix_frontend_server_name: "localhost"
+
+    # Config paths
+    zabbix_server_conf: "/etc/zabbix/zabbix_server.conf"
+    zabbix_nginx_conf: "/etc/zabbix/nginx.conf"
+
+    # Packages from Zabbix instructions (plus mysql server/client + tooling)
+    zabbix_packages:
+      - zabbix-server-mysql
+      - zabbix-frontend-php
+      - zabbix-nginx-conf
+      - zabbix-sql-scripts
+      - zabbix-agent
+
+    base_packages:
+      - wget
+      - ca-certificates
+      - gnupg
+      - lsb-release
+      - mysql-server
+      - mysql-client
+      - gzip
+
+  handlers:
+    - name: Restart Zabbix and web stack
+      ansible.builtin.service:
+        name: "{{ item }}"
+        state: restarted
+      loop:
+        - zabbix-server
+        - zabbix-agent
+        - nginx
+        - php8.3-fpm
+
+  tasks:
+    - name: Sanity check OS
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.distribution == "Ubuntu"
+          - ansible_facts.distribution_version == "24.04"
+        fail_msg: "This playbook is intended for Ubuntu 24.04 only."
+
+    - name: Install base packages (MySQL, wget, etc.)
+      ansible.builtin.apt:
+        name: "{{ base_packages }}"
+        state: present
+        update_cache: true
+
+    - name: Ensure MySQL is running and enabled
+      ansible.builtin.service:
+        name: mysql
+        state: started
+        enabled: true
+
+    - name: Download Zabbix repo .deb
+      ansible.builtin.get_url:
+        url: "{{ zabbix_release_deb_url }}"
+        dest: "{{ zabbix_release_deb_path }}"
+        mode: "0644"
+
+    - name: Install Zabbix repo package
+      ansible.builtin.apt:
+        deb: "{{ zabbix_release_deb_path }}"
+
+    - name: apt update (after adding Zabbix repo)
+      ansible.builtin.apt:
+        update_cache: true
+
+    - name: Install Zabbix server, frontend, agent packages
+      ansible.builtin.apt:
+        name: "{{ zabbix_packages }}"
+        state: present
+
+    # ---- DB setup (local MySQL). Ubuntu default root uses unix_socket; we run as root via sudo without -p. ----
+    - name: Create Zabbix database (utf8mb4_bin)
+      ansible.builtin.command:
+        cmd: >
+          mysql -e "CREATE DATABASE IF NOT EXISTS {{ zabbix_db_name }}
+          CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;"
+      changed_when: false  # mysql -e doesn't report idempotency cleanly; we keep overall run clean
+
+    - name: Create Zabbix DB user (if missing) and grant privileges
+      ansible.builtin.shell: |
+        set -euo pipefail
+        mysql -e "CREATE USER IF NOT EXISTS '{{ zabbix_db_user }}'@'localhost' IDENTIFIED BY '{{ zabbix_db_password }}';"
+        mysql -e "ALTER USER '{{ zabbix_db_user }}'@'localhost' IDENTIFIED BY '{{ zabbix_db_password }}';"
+        mysql -e "GRANT ALL PRIVILEGES ON {{ zabbix_db_name }}.* TO '{{ zabbix_db_user }}'@'localhost';"
+        mysql -e "FLUSH PRIVILEGES;"
+      args:
+        executable: /bin/bash
+      no_log: true
+
+    - name: Enable log_bin_trust_function_creators for import
+      ansible.builtin.command:
+        cmd: mysql -e "SET GLOBAL log_bin_trust_function_creators = 1;"
+      changed_when: false
+
+    - name: Check whether Zabbix schema is already imported (users table exists)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        mysql -N -B -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='{{ zabbix_db_name }}' AND table_name='users';"
+      args:
+        executable: /bin/bash
+      register: zbx_users_table_count
+      changed_when: false
+
+    - name: Import initial schema and data (only if not already imported)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        zcat /usr/share/zabbix-sql-scripts/mysql/server.sql.gz | \
+          mysql --default-character-set=utf8mb4 -u{{ zabbix_db_user }} -p'{{ zabbix_db_password }}' {{ zabbix_db_name }}
+      args:
+        executable: /bin/bash
+      when: (zbx_users_table_count.stdout | int) == 0
+      no_log: true
+
+    - name: Disable log_bin_trust_function_creators after import
+      ansible.builtin.command:
+        cmd: mysql -e "SET GLOBAL log_bin_trust_function_creators = 0;"
+      changed_when: false
+
+    - name: Set DBPassword in zabbix_server.conf
+      ansible.builtin.lineinfile:
+        path: "{{ zabbix_server_conf }}"
+        regexp: '^\s*#?\s*DBPassword='
+        line: "DBPassword={{ zabbix_db_password }}"
+        create: false
+      notify: Restart Zabbix and web stack
+      no_log: true
+
+    # ---- Nginx frontend config (/etc/zabbix/nginx.conf): uncomment + set listen/server_name ----
+    - name: Set 'listen' in /etc/zabbix/nginx.conf (uncomment and set)
+      ansible.builtin.replace:
+        path: "{{ zabbix_nginx_conf }}"
+        regexp: '^\s*#\s*listen\s+\d+;'
+        replace: "        listen {{ zabbix_frontend_listen_port }};"
+      notify: Restart Zabbix and web stack
+
+    - name: Set 'server_name' in /etc/zabbix/nginx.conf (uncomment and set)
+      ansible.builtin.replace:
+        path: "{{ zabbix_nginx_conf }}"
+        regexp: '^\s*#\s*server_name\s+.*;'
+        replace: "        server_name {{ zabbix_frontend_server_name }};"
+      notify: Restart Zabbix and web stack
+
+    - name: Ensure nginx and php-fpm are enabled
+      ansible.builtin.service:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+      loop:
+        - nginx
+        - php8.3-fpm
+
+    - name: Ensure zabbix-server and zabbix-agent are enabled and started
+      ansible.builtin.service:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+      loop:
+        - zabbix-server
+        - zabbix-agent
+
+    - name: Final restart to apply config changes
+      ansible.builtin.meta: flush_handlers
+
+    - name: Show frontend URL hint
+      ansible.builtin.debug:
+        msg:
+          - "Zabbix frontend should be reachable at: http://{{ zabbix_frontend_server_name }}:{{ zabbix_frontend_listen_port }}/"
+          - "If server_name is not resolvable, use the host IP instead."
+
